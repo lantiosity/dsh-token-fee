@@ -2779,6 +2779,86 @@ if (!hasRealReact) {
 }
 
 // 等所有异步用例落定，再汇总——异步断言晚于同步部分完成，先于它们退出就会漏报。
+test('auxViews：自动审核按同一价目表折算，搜索按 searchPrice 计价', () => {
+  const aux = {
+    purposes: {
+      'auto-review': {
+        calls: 2,
+        rows: [{ provider: 'deepseek-official', model: 'deepseek-flash', tariff: 'peak', input: 1_000_000, cacheRead: 0, cacheWrite: 0, output: 0 }],
+      },
+    },
+    searches: { total: 4, byProvider: { 'deepseek-search-api': 4 } },
+    searchPrice: 0.05,
+  }
+  const result = clientExports.auxViews(aux, [SPLIT_BUILTIN], 'CNY', {})
+  assert.equal(result.purposes.length, 1)
+  const item = result.purposes[0]
+  assert.equal(item.purpose, 'auto-review')
+  assert.equal(item.calls, 2)
+  assert.equal(item.view.tokens, 1_000_000)
+  // 1M input @ peak ¥2/M = ¥2.00（SPLIT_BUILTIN 的 peak.input = 2）
+  assert.equal(item.view.amount, 2)
+  assert.equal(result.searches.total, 4)
+  assert.equal(result.searches.cost, 0.2)
+  // 未配置单价：仍给出次数，但不臆造金额
+  const noPrice = clientExports.auxViews({ ...aux, searchPrice: null }, [SPLIT_BUILTIN], 'CNY', {})
+  assert.equal(noPrice.searches.total, 4)
+  assert.equal(noPrice.searches.cost, null)
+  // 没有任何记录：空视图
+  const empty = clientExports.auxViews(null, [SPLIT_BUILTIN], 'CNY', {})
+  assert.deepEqual(empty.purposes, [])
+  assert.equal(empty.searches.total, 0)
+  assert.equal(empty.searches.cost, null)
+})
+
+test('明细面板展示「其他花费」分节（自动审核与搜索）', () => {
+  const view = clientExports.computeView({
+    rows: [{ provider: 'deepseek-official', model: 'deepseek-flash', tariff: 'peak', input: 1000, cacheRead: 0, cacheWrite: 0, output: 10 }],
+  }, [SPLIT_BUILTIN], 'CNY', {})
+  const emptyTotal = clientExports.computeView({ rows: [] }, [SPLIT_BUILTIN], 'CNY', {})
+  const aux = clientExports.auxViews({
+    purposes: {
+      'auto-review': {
+        calls: 2,
+        rows: [{ provider: 'deepseek-official', model: 'deepseek-flash', tariff: 'peak', input: 1_000_000, cacheRead: 0, cacheWrite: 0, output: 0 }],
+      },
+    },
+    searches: { total: 4, byProvider: {} },
+    searchPrice: 0.05,
+  }, [SPLIT_BUILTIN], 'CNY', {})
+  const html = render(react.createElement(clientExports.FeeDetail, {
+    view,
+    subagents: { cards: [], rows: [], missing: 0, truncated: 0, total: emptyTotal, error: null },
+    aux,
+    exchangeRates: {},
+    t,
+    pricingError: null,
+    onConfigure: () => {},
+  }))
+  assert.match(html, /data-aux="true"/)
+  assert.match(html, /detail\.auxTitle/)
+  assert.match(html, /detail\.auxAutoReview/)
+  assert.match(html, /detail\.auxSearch/)
+  // 未配置单价时只显示次数与提示
+  const noPrice = render(react.createElement(clientExports.FeeDetail, {
+    view,
+    subagents: { cards: [], rows: [], missing: 0, truncated: 0, total: emptyTotal, error: null },
+    aux: { ...aux, searches: { ...aux.searches, price: null, cost: null } },
+    exchangeRates: {},
+    t,
+    pricingError: null,
+    onConfigure: () => {},
+  }))
+  assert.match(noPrice, /detail\.auxSearchNoPrice/)
+})
+
+test('buildSavePayload 与保存请求体保留文件层的 searchPrice', () => {
+  const payload = clientExports.buildSavePayload([draftEntry()], {}, t, { USD: 7.2 }, 0.05)
+  assert.equal(payload.searchPrice, 0.05)
+  assert.equal('searchPrice' in clientExports.buildSavePayload([draftEntry()], {}, t, {}, null), false)
+  assert.equal('searchPrice' in clientExports.buildSavePayload([draftEntry()], {}, t, {}), false)
+})
+
 await Promise.all(pending)
 
 for (const failure of failures) {

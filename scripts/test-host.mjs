@@ -41,16 +41,28 @@ async function test(label, body) {
 }
 
 function fakeContext(services = ['sessionProjections', 'webServer'], available = {}) {
-  const captured = { projections: [], disposed: [], routes: [], effects: 0 }
+  const captured = { projections: [], disposed: [], routes: [], effects: 0, listeners: [], cleanups: [] }
   const context = {
     get: name => available[name],
+    effect(factory) {
+      captured.effects += 1
+      const disposer = factory()
+      if (typeof disposer === 'function') captured.cleanups.push(disposer)
+      return typeof disposer === 'function' ? disposer : () => {}
+    },
     inject(deps, callback) {
       if (!deps.some(dep => services.includes(dep))) return
       callback({
         get: name => available[name],
+        // 瀑布 / 事件监听：测试里把监听器收集起来手动触发（见 emitListener）。
+        on(event, listener) {
+          captured.listeners.push({ event, listener })
+          return () => {}
+        },
         effect(factory) {
           captured.effects += 1
           const disposer = factory()
+          if (typeof disposer === 'function') captured.cleanups.push(disposer)
           return typeof disposer === 'function' ? disposer : () => {}
         },
         sessionProjections: {
@@ -146,7 +158,7 @@ await test('非法展示币种在装载时失败', () => {
   assert.throws(() => resolveConfig({ displayCurrency: 'RMB' }), /displayCurrency/)
 })
 
-await test('apply 注册投影与四个端点', () => {
+await test('apply 注册投影与五个端点', () => {
   const { context, captured } = fakeContext()
   apply(context, undefined)
   assert.equal(captured.projections.length, 1)
@@ -157,6 +169,8 @@ await test('apply 注册投影与四个端点', () => {
     // 路由建议拆成独立端点：模型发现可能很慢，不能拖住胶囊要读的价目表。
     '/api/token-fee/routes',
     '/api/token-fee/subagents',
+    // 辅助花费（自动审核 / 搜索）统计。
+    '/api/token-fee/aux',
   ].sort())
 })
 
@@ -1372,6 +1386,119 @@ await test('Config 校验是同步的（cordis 不支持异步校验）', () => 
 })
 
 //#endregion
+
+await test('辅助花费：llm/stream 截取辅助调用 usage，tools/execute 统计搜索次数', async () => {
+  const { mkdtemp, readFile: readText } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'token-fee-aux-'))
+  const pricingFile = join(dir, 'token-fee.json')
+  const { context, captured } = fakeContext(['llm', 'tools', 'webServer'])
+  apply(context, { pricingFile })
+  const llmListener = captured.listeners.find(item => item.event === 'llm/stream')
+  const toolsListener = captured.listeners.find(item => item.event === 'tools/execute')
+  assert.ok(llmListener !== undefined, '应挂上 llm/stream 监听')
+  assert.ok(toolsListener !== undefined, '应挂上 tools/execute 监听')
+
+  // 1) 带 purpose 的辅助调用：分片原样转发，usage 记入账本
+  const seen = []
+  const options = { provider: 'deepseek-official', model: 'deepseek-flash', purpose: 'auto-review', sessionId: 'sess-1' }
+  const stream = llmListener.listener(options, () => (async function* () {
+    yield { type: 'text-delta', index: 0, text: 'ok' }
+    yield { type: 'usage', usage: { inputTokens: 1200, outputTokens: 150, cacheReadTokens: 300 } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })())
+  for await (const chunk of stream) seen.push(chunk.type)
+  assert.deepEqual(seen, ['text-delta', 'usage', 'finish'], '包装器必须原样转发分片')
+
+  // 主对话（无 purpose）不计入辅助花费
+  const mainStream = llmListener.listener(
+    { provider: 'deepseek-official', model: 'deepseek-flash', sessionId: 'sess-1' },
+    () => (async function* () { yield { type: 'usage', usage: { inputTokens: 9, outputTokens: 1 } } })(),
+  )
+  for await (const _chunk of mainStream) { /* 消费掉 */ }
+
+  // 中途抛错：已上报的 usage 仍计入，错误继续向上抛
+  const failing = llmListener.listener(
+    { provider: 'deepseek-official', model: 'deepseek-flash', purpose: 'session-title', sessionId: 'sess-1' },
+    () => (async function* () {
+      yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 2 } }
+      throw new Error('boom')
+    })(),
+  )
+  let threw = false
+  try { for await (const _chunk of failing) { /* drain */ } } catch { threw = true }
+  assert.equal(threw, true, '流里的错误必须继续向上抛')
+
+  // 2) web_search 工具：queries 去重后计数；其他工具不记
+  await toolsListener.listener({
+    name: 'web_search',
+    arguments: { queries: ['one', 'two', 'one'] },
+    agent: { session: { id: 'sess-1' } },
+  }, async () => ({ ok: true }))
+  await toolsListener.listener({
+    name: 'bash',
+    arguments: { command: 'ls' },
+    agent: { session: { id: 'sess-1' } },
+  }, async () => ({ ok: true }))
+
+  // 3) 端点读取
+  const route = captured.routes.find(item => item.path === '/api/token-fee/aux')
+  const response = await getRoute(route, '/api/token-fee/aux?session=sess-1')
+  assert.equal(response.status, 200)
+  const payload = response.payload
+  assert.equal(payload.ok, true)
+  assert.equal(payload.purposes['auto-review'].calls, 1)
+  const row = payload.purposes['auto-review'].rows[0]
+  assert.equal(row.provider, 'deepseek-official')
+  assert.equal(row.model, 'deepseek-flash')
+  assert.equal(row.input, 1200)
+  assert.equal(row.output, 150)
+  assert.equal(row.cacheRead, 300)
+  assert.equal(row.cacheWrite, 0)
+  assert.ok(['peak', 'offPeak', 'flat'].includes(row.tariff), 'tariff 应是三档之一')
+  assert.equal(payload.purposes['session-title'].calls, 1, '抛错的辅助调用也要计入已上报的 usage')
+  assert.equal(payload.searches.total, 2, '重复的查询只算一次')
+  assert.equal(payload.searchPrice, null, '未配置 searchPrice 时为 null')
+  // 未知会话：空统计而不是报错
+  const empty = await getRoute(route, '/api/token-fee/aux?session=nobody')
+  assert.equal(empty.status, 200)
+  assert.deepEqual(empty.payload.purposes, {})
+  assert.equal(empty.payload.searches.total, 0)
+
+  // 4) 落盘与重新装载
+  await new Promise(resolve => setTimeout(resolve, 700))
+  const saved = JSON.parse(await readText(join(dir, 'token-fee-aux.json'), 'utf8'))
+  assert.equal(saved.version, 1)
+  assert.equal(saved.sessions['sess-1'].purposes['auto-review'].calls, 1)
+  assert.equal(saved.sessions['sess-1'].searches.total, 2)
+  const { AuxLedger } = await import('../lib/index.js')
+  const reloaded = new AuxLedger(join(dir, 'token-fee-aux.json'))
+  assert.equal(reloaded.snapshot('sess-1').purposes['auto-review'].rows[0].input, 1200)
+})
+
+await test('searchPrice：非负校验、快照暴露、保存时保留或清空', async () => {
+  const { mkdtemp, writeFile: writeJson } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'token-fee-price-'))
+  const file = join(dir, 'token-fee.json')
+  await writeJson(file, JSON.stringify({ version: 1, entries: [], searchPrice: 0.05 }), 'utf8')
+  const store = new PricingStore(resolveConfig({ pricingFile: file }))
+  await store.refresh()
+  assert.equal(store.fileError, null)
+  assert.equal(store.snapshot().searchPrice, 0.05)
+  assert.equal(store.snapshot().file.searchPrice, 0.05)
+
+  // 负值 / 非数字：整份文件被判无效，searchPrice 回退为 null
+  for (const bad of [-1, '0.05']) {
+    await writeJson(file, JSON.stringify({ version: 1, entries: [], searchPrice: bad }), 'utf8')
+    const invalid = new PricingStore(resolveConfig({ pricingFile: file }))
+    await invalid.refresh()
+    assert.match(invalid.fileError ?? '', /searchPrice/, `非法 searchPrice ${bad} 应被判无效`)
+    assert.equal(invalid.snapshot().searchPrice, null)
+  }
+})
 
 for (const failure of failures) {
   console.error(`✗ ${failure.label}`)

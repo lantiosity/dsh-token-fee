@@ -90,6 +90,7 @@
 | 字段 | 含义 |
 | --- | --- |
 | `exchangeRates` | 折算汇率表：`{ 币种代码: 数值 }`，含义是 1 单位该币种等于多少展示币种。写在文件里改完即生效；`cordis.yml` 那份作为管理员覆盖，同币种以配置为准。空表不必写。 |
+| `searchPrice` | 可选。每次网页搜索的单价（非负数字，展示币种）。配置后明细面板的「其他花费」按「搜索次数 × 单价」给出搜索金额；不配置只显示次数。设置页保存会原样保留它。 |
 | `id` | 条目标识，**必填**；同一层内用于去重（同层重复的 `(provider, model, currency)` 会被拒绝）。 |
 | `provider` | 路由 provider id，例如 `deepseek-official` 或你自己的中转商 id。`*` 表示通配。 |
 | `model` | 模型 id，例如 `deepseek-flash`。`*` 表示通配。 |
@@ -302,6 +303,7 @@ Field reference:
 | Field | Meaning |
 | --- | --- |
 | `exchangeRates` | Conversion table: `{ currency code: number }`, where the number is how many display-currency units one unit of that currency is worth. Editing it in this file applies immediately; the `cordis.yml` copy remains the administrator override and wins per currency. An empty table can be omitted. |
+| `searchPrice` | Optional. Cost of one web search (non-negative number, in the display currency). When set, the "Other spending" section shows search spending as count × price; otherwise only the count is shown. Saving from the settings page preserves it. |
 | `id` | Entry identity, **required**; used for de-duplication within one layer (a repeated `(provider, model, currency)` in the same layer is rejected). |
 | `provider` | Route provider id, for example `deepseek-official` or your own reseller id. `*` is a wildcard. |
 | `model` | Model id, for example `deepseek-flash`. `*` is a wildcard. |
