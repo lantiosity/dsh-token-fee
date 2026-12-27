@@ -2796,6 +2796,8 @@ test('auxViews：自动审核按同一价目表折算，搜索按 searchPrice �
   assert.equal(item.purpose, 'auto-review')
   assert.equal(item.calls, 2)
   assert.equal(item.view.tokens, 1_000_000)
+  // 辅助调用的原始行也要暴露出来，供合计并入
+  assert.equal(result.rows.length, 1)
   // 1M input @ peak ¥2/M = ¥2.00（SPLIT_BUILTIN 的 peak.input = 2）
   assert.equal(item.view.amount, 2)
   assert.equal(result.searches.total, 4)
@@ -2836,6 +2838,8 @@ test('明细面板展示「其他花费」分节（自动审核与搜索）', ()
     onConfigure: () => {},
   }))
   assert.match(html, /data-aux="true"/)
+  // 有辅助花费时总计标题写明已计入
+  assert.match(html, /detail\.totalLabelWithAux/)
   assert.match(html, /detail\.auxTitle/)
   assert.match(html, /detail\.auxAutoReview/)
   assert.match(html, /detail\.auxSearch/)
@@ -2857,6 +2861,31 @@ test('buildSavePayload 与保存请求体保留文件层的 searchPrice', () => 
   assert.equal(payload.searchPrice, 0.05)
   assert.equal('searchPrice' in clientExports.buildSavePayload([draftEntry()], {}, t, {}, null), false)
   assert.equal('searchPrice' in clientExports.buildSavePayload([draftEntry()], {}, t, {}), false)
+})
+
+test('addDisplayCost：搜索金额并进展示币种总计，不动 token 与分组', () => {
+  const base = clientExports.computeView({
+    rows: [{ provider: 'deepseek-official', model: 'deepseek-flash', tariff: 'peak', input: 1_000_000, cacheRead: 0, cacheWrite: 0, output: 0 }],
+  }, [SPLIT_BUILTIN], 'CNY', {})
+  assert.equal(base.amount, 2)
+  const withCost = clientExports.addDisplayCost(base, 0.15)
+  assert.equal(withCost.amount, 2.15)
+  assert.equal(withCost.tokens, base.tokens, 'token 数不变')
+  assert.equal(withCost.groups.length, base.groups.length)
+  const cny = withCost.totals.find(item => item.currency === 'CNY')
+  assert.ok(Math.abs(cny.amount - 2.15) < 1e-9)
+  assert.equal(withCost.convertedAmount, 2.15)
+  // 0 / 非数字：原样返回
+  assert.equal(clientExports.addDisplayCost(base, 0), base)
+  assert.equal(clientExports.addDisplayCost(base, null), base)
+  // 本会话 + 辅助行一起重算：辅助行按同一本价目表计费
+  const merged = clientExports.computeView({
+    rows: [
+      { provider: 'deepseek-official', model: 'deepseek-flash', tariff: 'peak', input: 500_000, cacheRead: 0, cacheWrite: 0, output: 0 },
+      { provider: 'deepseek-official', model: 'deepseek-flash', tariff: 'peak', input: 250_000, cacheRead: 0, cacheWrite: 0, output: 0 },
+    ],
+  }, [SPLIT_BUILTIN], 'CNY', {})
+  assert.equal(merged.amount, 1.5)
 })
 
 await Promise.all(pending)
