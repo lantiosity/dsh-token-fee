@@ -90,7 +90,7 @@
 | 字段 | 含义 |
 | --- | --- |
 | `exchangeRates` | 折算汇率表：`{ 币种代码: 数值 }`，含义是 1 单位该币种等于多少展示币种。写在文件里改完即生效；`cordis.yml` 那份作为管理员覆盖，同币种以配置为准。空表不必写。 |
-| `searchPrice` | 可选。每次网页搜索的单价（非负数字，展示币种）。配置后明细面板的「其他花费」按「搜索次数 × 单价」给出搜索金额；不配置只显示次数。设置页保存会原样保留它。 |
+| `searchPrices` | 可选。按搜索提供方分别配置的单价：`{ 搜索提供方 id: { amount, currency } }`（amount 是非负数字，currency 是三字母币种代码）。内置价只对应 DeepSeek 官方 Search API（提供方 id `deepseek-search-api`：5 元 / 1,000 次成功请求 = 0.005 CNY/次），**不会套用到其他搜索提供方**；旧版 Messages 搜索（`deepseek-official`）或第三方搜索 API 需要计价时在此单独配置，未配置的提供方只统计次数。也可以在价格设置的「搜索单价」区图形化编辑；设置页保存会原样保留。 |
 | `id` | 条目标识，**必填**；同一层内用于去重（同层重复的 `(provider, model, currency)` 会被拒绝）。 |
 | `provider` | 路由 provider id，例如 `deepseek-official` 或你自己的中转商 id。`*` 表示通配。 |
 | `model` | 模型 id，例如 `deepseek-flash`。`*` 表示通配。 |
@@ -303,7 +303,7 @@ Field reference:
 | Field | Meaning |
 | --- | --- |
 | `exchangeRates` | Conversion table: `{ currency code: number }`, where the number is how many display-currency units one unit of that currency is worth. Editing it in this file applies immediately; the `cordis.yml` copy remains the administrator override and wins per currency. An empty table can be omitted. |
-| `searchPrice` | Optional. Cost of one web search (non-negative number, in the display currency). When set, the "Other spending" section shows search spending as count × price; otherwise only the count is shown. Saving from the settings page preserves it. |
+| `searchPrices` | Optional. Prices per search provider: `{ search provider id: { amount, currency } }` (amount a non-negative number, currency a 3-letter code). The built-in price applies only to DeepSeek's official Search API (provider `deepseek-search-api`: ¥5 per 1,000 successful requests = 0.005 CNY per search) and is **never applied to other search providers**; configure legacy Messages search (`deepseek-official`) or third-party search APIs here to price them — providers without a price are counted without an amount. Can also be edited graphically in the "Search prices" section of the pricing settings; saving from the settings page preserves it. |
 | `id` | Entry identity, **required**; used for de-duplication within one layer (a repeated `(provider, model, currency)` in the same layer is rejected). |
 | `provider` | Route provider id, for example `deepseek-official` or your own reseller id. `*` is a wildcard. |
 | `model` | Model id, for example `deepseek-flash`. `*` is a wildcard. |

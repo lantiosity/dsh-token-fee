@@ -2779,7 +2779,7 @@ if (!hasRealReact) {
 }
 
 // 等所有异步用例落定，再汇总——异步断言晚于同步部分完成，先于它们退出就会漏报。
-test('auxViews：自动审核按同一价目表折算，搜索按 searchPrice 计价', () => {
+test('auxViews：按搜索提供方各自的单价计价，未配置的只计次数', () => {
   const aux = {
     purposes: {
       'auto-review': {
@@ -2787,10 +2787,10 @@ test('auxViews：自动审核按同一价目表折算，搜索按 searchPrice �
         rows: [{ provider: 'deepseek-official', model: 'deepseek-flash', tariff: 'peak', input: 1_000_000, cacheRead: 0, cacheWrite: 0, output: 0 }],
       },
     },
-    searches: { total: 4, byProvider: { 'deepseek-search-api': 4 } },
-    searchPrice: 0.05,
+    searches: { total: 6, byProvider: { 'deepseek-search-api': 4, 'deepseek-official': 2 } },
   }
-  const result = clientExports.auxViews(aux, [SPLIT_BUILTIN], 'CNY', {})
+  const prices = { 'deepseek-search-api': { amount: 0.005, currency: 'CNY' } }
+  const result = clientExports.auxViews(aux, [SPLIT_BUILTIN], 'CNY', {}, prices)
   assert.equal(result.purposes.length, 1)
   const item = result.purposes[0]
   assert.equal(item.purpose, 'auto-review')
@@ -2800,24 +2800,33 @@ test('auxViews：自动审核按同一价目表折算，搜索按 searchPrice �
   assert.equal(result.rows.length, 1)
   // 1M input @ peak ¥2/M = ¥2.00（SPLIT_BUILTIN 的 peak.input = 2）
   assert.equal(item.view.amount, 2)
-  assert.equal(result.searches.total, 4)
-  assert.equal(result.searches.cost, 0.2)
-  // 未配置单价：仍给出次数，但不臆造金额
-  const noPrice = clientExports.auxViews({ ...aux, searchPrice: null }, [SPLIT_BUILTIN], 'CNY', {})
-  assert.equal(noPrice.searches.total, 4)
-  assert.equal(noPrice.searches.cost, null)
-  // 没有任何记录：空视图
-  const empty = clientExports.auxViews(null, [SPLIT_BUILTIN], 'CNY', {})
+  // 4 次 deepseek-search-api × ¥0.005 = ¥0.02；2 次 deepseek-official 没有单价，只计次数
+  assert.equal(result.searches.total, 6)
+  assert.equal(result.searches.priced, 4)
+  assert.equal(result.searches.unpriced, 2)
+  assert.ok(Math.abs(result.searches.byCurrency.CNY - 0.02) < 1e-12)
+  assert.equal(result.searches.summary.amount, 0.02)
+  // 只用了其他提供方时：即使传了 DeepSeek 官方 Search API 的单价，也不套用
+  const other = clientExports.auxViews(
+    { purposes: {}, searches: { total: 2, byProvider: { 'deepseek-official': 2 } } },
+    [SPLIT_BUILTIN], 'CNY', {}, prices,
+  )
+  assert.equal(other.searches.priced, 0)
+  assert.equal(other.searches.unpriced, 2)
+  assert.deepEqual(other.searches.byCurrency, {})
+  // 空
+  const empty = clientExports.auxViews(null, [SPLIT_BUILTIN], 'CNY', {}, {})
   assert.deepEqual(empty.purposes, [])
   assert.equal(empty.searches.total, 0)
-  assert.equal(empty.searches.cost, null)
+  assert.equal(empty.searches.priced, 0)
 })
 
-test('明细面板展示「其他花费」分节（自动审核与搜索）', () => {
+test('明细面板展示「其他花费」分节：有价显示金额，无价只提示次数', () => {
   const view = clientExports.computeView({
     rows: [{ provider: 'deepseek-official', model: 'deepseek-flash', tariff: 'peak', input: 1000, cacheRead: 0, cacheWrite: 0, output: 10 }],
   }, [SPLIT_BUILTIN], 'CNY', {})
   const emptyTotal = clientExports.computeView({ rows: [] }, [SPLIT_BUILTIN], 'CNY', {})
+  const prices = { 'deepseek-search-api': { amount: 0.005, currency: 'CNY' } }
   const aux = clientExports.auxViews({
     purposes: {
       'auto-review': {
@@ -2825,9 +2834,8 @@ test('明细面板展示「其他花费」分节（自动审核与搜索）', ()
         rows: [{ provider: 'deepseek-official', model: 'deepseek-flash', tariff: 'peak', input: 1_000_000, cacheRead: 0, cacheWrite: 0, output: 0 }],
       },
     },
-    searches: { total: 4, byProvider: {} },
-    searchPrice: 0.05,
-  }, [SPLIT_BUILTIN], 'CNY', {})
+    searches: { total: 4, byProvider: { 'deepseek-search-api': 4 } },
+  }, [SPLIT_BUILTIN], 'CNY', {}, prices)
   const html = render(react.createElement(clientExports.FeeDetail, {
     view,
     subagents: { cards: [], rows: [], missing: 0, truncated: 0, total: emptyTotal, error: null },
@@ -2843,41 +2851,61 @@ test('明细面板展示「其他花费」分节（自动审核与搜索）', ()
   assert.match(html, /detail\.auxTitle/)
   assert.match(html, /detail\.auxAutoReview/)
   assert.match(html, /detail\.auxSearch/)
-  // 未配置单价时只显示次数与提示
-  const noPrice = render(react.createElement(clientExports.FeeDetail, {
+  // 4 × ¥0.005 = ¥0.02 出现在搜索行里
+  assert.match(html, /0\.02/)
+  // 只有其他提供方（无单价）：提示未配置单价，不算成 DeepSeek 官方价
+  const unpriced = clientExports.auxViews({
+    purposes: {},
+    searches: { total: 2, byProvider: { 'deepseek-official': 2 } },
+  }, [SPLIT_BUILTIN], 'CNY', {}, prices)
+  const html2 = render(react.createElement(clientExports.FeeDetail, {
     view,
     subagents: { cards: [], rows: [], missing: 0, truncated: 0, total: emptyTotal, error: null },
-    aux: { ...aux, searches: { ...aux.searches, price: null, cost: null } },
+    aux: unpriced,
     exchangeRates: {},
     t,
     pricingError: null,
     onConfigure: () => {},
   }))
-  assert.match(noPrice, /detail\.auxSearchNoPrice/)
+  assert.match(html2, /detail\.auxSearchNoPrice/)
 })
 
-test('buildSavePayload 与保存请求体保留文件层的 searchPrice', () => {
-  const payload = clientExports.buildSavePayload([draftEntry()], {}, t, { USD: 7.2 }, 0.05)
-  assert.equal(payload.searchPrice, 0.05)
-  assert.equal('searchPrice' in clientExports.buildSavePayload([draftEntry()], {}, t, {}, null), false)
-  assert.equal('searchPrice' in clientExports.buildSavePayload([draftEntry()], {}, t, {}), false)
+test('buildSavePayload 规范化并保留 searchPrices；空表不写该键', () => {
+  const payload = clientExports.buildSavePayload([draftEntry()], {}, t, {}, {
+    'deepseek-search-api': { amount: '0.005', currency: 'cny' },
+    'other-search': { amount: 0.01, currency: 'USD' },
+  })
+  assert.deepEqual(payload.searchPrices, {
+    'deepseek-search-api': { amount: 0.005, currency: 'CNY' },
+    'other-search': { amount: 0.01, currency: 'USD' },
+  })
+  assert.equal('searchPrices' in clientExports.buildSavePayload([draftEntry()], {}, t, {}, {}), false)
+  assert.equal('searchPrices' in clientExports.buildSavePayload([draftEntry()], {}, t, {}), false)
 })
 
-test('addDisplayCost：搜索金额并进展示币种总计，不动 token 与分组', () => {
+test('addCurrencyCost：多币种搜索金额并进总计，不动 token 与分组', () => {
   const base = clientExports.computeView({
     rows: [{ provider: 'deepseek-official', model: 'deepseek-flash', tariff: 'peak', input: 1_000_000, cacheRead: 0, cacheWrite: 0, output: 0 }],
   }, [SPLIT_BUILTIN], 'CNY', {})
   assert.equal(base.amount, 2)
-  const withCost = clientExports.addDisplayCost(base, 0.15)
-  assert.equal(withCost.amount, 2.15)
+  const withCost = clientExports.addCurrencyCost(base, { CNY: 0.02 }, {})
+  assert.equal(withCost.amount, 2.02)
   assert.equal(withCost.tokens, base.tokens, 'token 数不变')
   assert.equal(withCost.groups.length, base.groups.length)
   const cny = withCost.totals.find(item => item.currency === 'CNY')
-  assert.ok(Math.abs(cny.amount - 2.15) < 1e-9)
-  assert.equal(withCost.convertedAmount, 2.15)
-  // 0 / 非数字：原样返回
-  assert.equal(clientExports.addDisplayCost(base, 0), base)
-  assert.equal(clientExports.addDisplayCost(base, null), base)
+  assert.ok(Math.abs(cny.amount - 2.02) < 1e-9)
+  assert.equal(withCost.convertedAmount, 2.02)
+  // 空 / 零：原样返回
+  assert.equal(clientExports.addCurrencyCost(base, {}, {}), base)
+  assert.equal(clientExports.addCurrencyCost(base, { CNY: 0 }, {}), base)
+  // 外币搜索单价：并入 byCurrency，折算需要汇率；缺汇率时 convertedAmount 为 null
+  const usd = clientExports.addCurrencyCost(base, { USD: 0.5 }, { USD: 7.2 })
+  assert.equal(usd.mixedCurrency, true)
+  assert.equal(usd.amount, 2)
+  assert.ok(Math.abs(usd.convertedAmount - (2 + 0.5 * 7.2)) < 1e-9)
+  const missing = clientExports.addCurrencyCost(base, { USD: 0.5 }, {})
+  assert.equal(missing.convertedAmount, null)
+  assert.deepEqual(missing.missingRates, ['USD'])
   // 本会话 + 辅助行一起重算：辅助行按同一本价目表计费
   const merged = clientExports.computeView({
     rows: [

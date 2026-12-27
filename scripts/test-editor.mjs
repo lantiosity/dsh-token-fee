@@ -63,17 +63,49 @@ function installBrowserGlobals() {
  * `window.__ModuleLoader__.load` 注册自己，复用同一实例会拿到上一次的模块缓存。
  * @param snapshotOverrides - 覆盖快照里的字段（例如 `file`）。
  */
-async function loadHarness(snapshotOverrides = {}) {
+async function loadHarness(snapshotOverrides = {}, options = {}) {
   installBrowserGlobals()
   let registered = null
   globalThis.window.__ModuleLoader__ = { load(spec) { registered = spec } }
   const clientUrl = pathToFileURL(join(ROOT, 'lib', 'client.js')).href
   await import(`${clientUrl}?v=${Date.now()}-${Math.random()}`)
 
-  // hooks 替身：只给初值，setter 是空操作。保存按钮的处理器读的是本次渲染的闭包，
+  // hooks 替身：默认只给初值，setter 是空操作——保存按钮的处理器读的是本次渲染的闭包，
   // 因此足以覆盖「点了保存之后发什么请求」。
+  // 传 { stateful: true } 时给出一套带状态的最小渲染驱动：setter 更新槽位并同步重算根
+  // 组件，用来真正驱动输入框 / 添加 / 删除 / 恢复内置这些交互（子组件被 flattenText 或
+  // walkElements 直接调用时仍走无状态分支，不占根组件的槽位）。
+  const stateful = options.stateful === true
+  let rootComponent = null
+  let rootProps = null
+  let hookSlots = []
+  let hookIndex = 0
+  let renderingRoot = false
+  let currentTree = null
+  const renderRoot = () => {
+    if (rootComponent === null) return
+    hookIndex = 0
+    renderingRoot = true
+    try {
+      currentTree = rootComponent(rootProps)
+    } finally {
+      renderingRoot = false
+    }
+  }
+  const initialOf = (initial) => (typeof initial === 'function' ? initial() : initial)
   const reactStub = {
-    useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
+    useState: (initial) => {
+      if (!stateful || !renderingRoot) return [initialOf(initial), () => {}]
+      const index = hookIndex++
+      if (!(index in hookSlots)) hookSlots[index] = initialOf(initial)
+      const set = (next) => {
+        const value = typeof next === 'function' ? next(hookSlots[index]) : next
+        if (Object.is(value, hookSlots[index])) return
+        hookSlots[index] = value
+        renderRoot()
+      }
+      return [hookSlots[index], set]
+    },
     useEffect: () => {},
     useLayoutEffect: () => {},
     useMemo: (factory) => factory(),
@@ -123,6 +155,8 @@ async function loadHarness(snapshotOverrides = {}) {
       holidaySets: {},
       configExchangeRates: {},
       configEntryCount: 0,
+      searchPrices: snapshotOverrides.searchPrices ?? { 'deepseek-search-api': { amount: 0.005, currency: 'CNY' } },
+      builtinSearchPrices: { 'deepseek-search-api': { amount: 0.005, currency: 'CNY' } },
       routes: [],
       file: {
         path: '/tmp/token-fee.json',
@@ -131,6 +165,7 @@ async function loadHarness(snapshotOverrides = {}) {
         rawEntries: fileEntries,
         schedules: null,
         exchangeRates: { USD: 7.2 },
+        searchPrices: snapshotOverrides.fileSearchPrices ?? {},
         error: snapshotOverrides.fileError ?? null,
         ...(snapshotOverrides.file ?? {}),
       },
@@ -139,7 +174,16 @@ async function loadHarness(snapshotOverrides = {}) {
 
   const api = exports.createPricingApi()
   await api.load(false)
-  return { exports, requests, api, t: makeTranslate() }
+  const t = makeTranslate()
+  /** 以带状态驱动挂载 PricingEditor；交互后由 getTree() 取当前元素树。 */
+  function mountEditor() {
+    rootComponent = exports.PricingEditor
+    rootProps = { pricing: api, t, onOverlayToggle: () => {} }
+    hookSlots = []
+    renderRoot()
+    return currentTree
+  }
+  return { exports, requests, api, t, mountEditor, getTree: () => currentTree }
 }
 
 /**
@@ -182,6 +226,32 @@ function findClickable(node, label) {
   const labelled = children === label || (Array.isArray(children) && children.length === 1 && children[0] === label)
   if (labelled && typeof props.onClick === 'function') return node
   return findClickable(children ?? null, label)
+}
+
+/** 深度遍历元素树，展开函数组件并访问每个宿主元素节点（用于定位 input）。 */
+function walkElements(node, visit) {
+  if (node === null || node === undefined || typeof node === 'boolean') return
+  if (typeof node === 'string' || typeof node === 'number') return
+  if (Array.isArray(node)) {
+    for (const child of node) walkElements(child, visit)
+    return
+  }
+  if (typeof node.type === 'function') {
+    walkElements(node.props?.children ?? null, visit)
+    walkElements(node.type(node.props ?? {}), visit)
+    return
+  }
+  visit(node)
+  walkElements(node.props?.children ?? null, visit)
+}
+
+/** 按渲染顺序收集元素树里的全部 <input>（含函数组件内部的）。 */
+function findInputs(tree) {
+  const inputs = []
+  walkElements(tree, (node) => {
+    if (node.type === 'input') inputs.push(node)
+  })
+  return inputs
 }
 
 await test('保存按钮发出的请求体带上文件层汇率（真实组件路径）', async () => {
@@ -298,6 +368,113 @@ await test('引用配置层（cordis.yml）规则的条目能保存', async () =
   const posts = requests.filter(entry => entry.init?.method === 'POST')
   assert.equal(posts.length, 1, '引用配置层规则的条目应能直接保存')
   assert.equal(JSON.parse(posts[0].init.body).entries[0].schedule, 'admin-rule')
+})
+
+await test('搜索单价配置区：内置官方价只对应 deepseek-search-api，保存时原样带回', async () => {
+  const { exports, requests, api, t } = await loadHarness()
+  const element = exports.PricingEditor({ pricing: api, t, onOverlayToggle: () => {} })
+  const text = flattenText(element)
+  assert.ok(text.includes('editor.searchPricesTitle'), '应有搜索单价配置区')
+  assert.ok(text.includes('deepseek-search-api'), '应列出内置搜索提供方')
+  assert.ok(text.includes('editor.searchPriceBuiltin'), '未覆盖时标为内置价')
+  findClickable(element, 'editor.save').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const posts = requests.filter(entry => entry.init?.method === 'POST')
+  assert.equal(posts.length, 1)
+  const body = JSON.parse(posts[0].init.body)
+  // 文件层原本没有 searchPrices：保存不应凭空写出内置价（内置价由 host 快照提供）
+  assert.equal('searchPrices' in body, false, '文件层没配时请求体不该带 searchPrices')
+})
+
+await test('文件层覆盖搜索单价：标为已覆盖并随保存请求体带回', async () => {
+  const { exports, requests, api, t } = await loadHarness({
+    fileSearchPrices: { 'deepseek-search-api': { amount: 0.004, currency: 'CNY' } },
+  })
+  const element = exports.PricingEditor({ pricing: api, t, onOverlayToggle: () => {} })
+  const text = flattenText(element)
+  assert.ok(text.includes('editor.searchPriceOverridden'), '覆盖内置价时应标出')
+  findClickable(element, 'editor.save').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const posts = requests.filter(entry => entry.init?.method === 'POST')
+  assert.equal(posts.length, 1)
+  const body = JSON.parse(posts[0].init.body)
+  assert.deepEqual(body.searchPrices, { 'deepseek-search-api': { amount: 0.004, currency: 'CNY' } })
+})
+
+await test('搜索单价图形化：添加其他搜索提供方（不继承内置价）并随保存写入', async () => {
+  const { exports, requests, t, mountEditor, getTree } = await loadHarness({}, { stateful: true })
+  mountEditor()
+  // 初始只有内置行（单价 + 币种）和添加行（提供方 id + 单价 + 币种），共 5 个输入框。
+  assert.equal(findInputs(getTree()).length, 5, '内置价一行 + 添加一行的输入框数量')
+  // 提供方 id 为空时点「添加」：本地拦下并提示，不新增行、不改变草稿。
+  findClickable(getTree(), 'editor.searchPriceAdd').props.onClick()
+  assert.ok(flattenText(getTree()).includes('editor.searchPriceNoProvider'), '空提供方应提示')
+  assert.equal((flattenText(getTree()).match(/editor\.searchPriceBuiltin/g) ?? []).length, 1, '仍只有内置行')
+  // 填 deepseek-official 的单价 0.02 CNY：
+  const [providerInput, amountInput] = findInputs(getTree()).slice(2)
+  providerInput.props.onChange({ target: { value: 'deepseek-official' } })
+  findInputs(getTree())[3].props.onChange({ target: { value: '0.02' } })
+  findClickable(getTree(), 'editor.searchPriceAdd').props.onClick()
+  const text = flattenText(getTree())
+  assert.ok(text.includes('deepseek-official'), '添加后应出现该提供方的行')
+  // 新行不是内置价：整页「内置价」标记仍只有 deepseek-search-api 那一行。
+  assert.equal((text.match(/editor\.searchPriceBuiltin/g) ?? []).length, 1, '其他提供方不继承内置价')
+  // 新行可删除（内置且未覆盖的行没有删除按钮）。
+  assert.ok(findClickable(getTree(), 'editor.searchPriceRemove') !== null, '新行应有删除按钮')
+  findClickable(getTree(), 'editor.save').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const posts = requests.filter(entry => entry.init?.method === 'POST')
+  assert.equal(posts.length, 1)
+  const body = JSON.parse(posts[0].init.body)
+  assert.deepEqual(body.searchPrices, { 'deepseek-official': { amount: 0.02, currency: 'CNY' } })
+  assert.equal('deepseek-search-api' in body.searchPrices, false, '没改内置价时不应把它写进文件')
+})
+
+await test('搜索单价图形化：覆盖内置价并保存，只有被覆盖的提供方写进文件', async () => {
+  const { exports, requests, t, mountEditor, getTree } = await loadHarness({}, { stateful: true })
+  mountEditor()
+  findInputs(getTree())[0].props.onChange({ target: { value: '0.004' } })
+  let text = flattenText(getTree())
+  assert.ok(text.includes('editor.searchPriceOverridden'), '改内置价后应标为已覆盖内置价')
+  assert.ok(findClickable(getTree(), 'editor.searchPriceReset') !== null, '被覆盖的内置行应可恢复内置')
+  findClickable(getTree(), 'editor.save').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const posts = requests.filter(entry => entry.init?.method === 'POST')
+  assert.equal(posts.length, 1)
+  const body = JSON.parse(posts[0].init.body)
+  assert.deepEqual(body.searchPrices, { 'deepseek-search-api': { amount: 0.004, currency: 'CNY' } })
+})
+
+await test('搜索单价图形化：删除自定义提供方 / 恢复内置后全部清空时显式发空表', async () => {
+  const { exports, requests, t, mountEditor, getTree } = await loadHarness({
+    fileSearchPrices: {
+      'deepseek-search-api': { amount: 0.004, currency: 'CNY' },
+      'deepseek-official': { amount: 0.02, currency: 'CNY' },
+    },
+  }, { stateful: true })
+  mountEditor()
+  let text = flattenText(getTree())
+  assert.ok(text.includes('editor.searchPriceOverridden'), '文件层覆盖内置价时应标为已覆盖')
+  assert.ok(text.includes('deepseek-official'), '应列出文件层配置的其他提供方')
+  // 恢复内置：从草稿里删掉覆盖项，自定义行仍在。
+  findClickable(getTree(), 'editor.searchPriceReset').props.onClick()
+  text = flattenText(getTree())
+  assert.ok(!text.includes('editor.searchPriceOverridden'), '恢复内置后不再标为已覆盖')
+  assert.ok(text.includes('deepseek-official'), '恢复内置不应影响其他提供方')
+  // 删除自定义提供方：草稿清空，内置价行回到只读的内置标记。
+  findClickable(getTree(), 'editor.searchPriceRemove').props.onClick()
+  text = flattenText(getTree())
+  assert.ok(!text.includes('deepseek-official'), '删除后不应再出现该提供方')
+  assert.ok(text.includes('editor.searchPriceBuiltin'), '内置价仍只读展示')
+  assert.equal(findClickable(getTree(), 'editor.searchPriceRemove'), null, '内置且未覆盖的行不应有删除按钮')
+  // 保存：文件层原本有 searchPrices、草稿全空 → 必须显式传 {}，
+  // 否则 host 的「缺省保留」兜底会把删除当作旧客户端而保留旧配置。
+  findClickable(getTree(), 'editor.save').props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const posts = requests.filter(entry => entry.init?.method === 'POST')
+  assert.equal(posts.length, 1)
+  const body = JSON.parse(posts[0].init.body)
+  assert.deepEqual(body.searchPrices, {}, '清空时必须显式发送空表')
 })
 
 if (failures.length > 0) {

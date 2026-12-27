@@ -1459,7 +1459,7 @@ await test('辅助花费：llm/stream 截取辅助调用 usage，tools/execute �
   assert.ok(['peak', 'offPeak', 'flat'].includes(row.tariff), 'tariff 应是三档之一')
   assert.equal(payload.purposes['session-title'].calls, 1, '抛错的辅助调用也要计入已上报的 usage')
   assert.equal(payload.searches.total, 2, '重复的查询只算一次')
-  assert.equal(payload.searchPrice, null, '未配置 searchPrice 时为 null')
+  // 搜索单价改由价目表快照提供（builtinSearchPrices / searchPrices），aux 端点不再带货
   // 未知会话：空统计而不是报错
   const empty = await getRoute(route, '/api/token-fee/aux?session=nobody')
   assert.equal(empty.status, 200)
@@ -1477,27 +1477,133 @@ await test('辅助花费：llm/stream 截取辅助调用 usage，tools/execute �
   assert.equal(reloaded.snapshot('sess-1').purposes['auto-review'].rows[0].input, 1200)
 })
 
-await test('searchPrice：非负校验、快照暴露、保存时保留或清空', async () => {
+await test('searchPrices：内置官方价只对应 deepseek-search-api，文件层按提供方覆盖', async () => {
   const { mkdtemp, writeFile: writeJson } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
   const dir = await mkdtemp(join(tmpdir(), 'token-fee-price-'))
   const file = join(dir, 'token-fee.json')
-  await writeJson(file, JSON.stringify({ version: 1, entries: [], searchPrice: 0.05 }), 'utf8')
+  await writeJson(file, JSON.stringify({ version: 1, entries: [] }), 'utf8')
   const store = new PricingStore(resolveConfig({ pricingFile: file }))
   await store.refresh()
   assert.equal(store.fileError, null)
-  assert.equal(store.snapshot().searchPrice, 0.05)
-  assert.equal(store.snapshot().file.searchPrice, 0.05)
+  // 内置：只给 DeepSeek 官方 Search API（¥5 / 1000 次 = 0.005 元/次，CNY）；
+  // 其他搜索提供方（旧版 Messages 搜索 deepseek-official 等）没有内置价。
+  const builtin = store.snapshot().builtinSearchPrices
+  assert.deepEqual(builtin['deepseek-search-api'], { amount: 0.005, currency: 'CNY' })
+  assert.equal(builtin['deepseek-official'], undefined)
+  assert.deepEqual(store.snapshot().searchPrices, builtin, '文件没配时生效价就是内置价')
+  assert.deepEqual(store.snapshot().file.searchPrices, {})
 
-  // 负值 / 非数字：整份文件被判无效，searchPrice 回退为 null
-  for (const bad of [-1, '0.05']) {
-    await writeJson(file, JSON.stringify({ version: 1, entries: [], searchPrice: bad }), 'utf8')
+  // 文件层按提供方覆盖 / 追加
+  await writeJson(file, JSON.stringify({
+    version: 1,
+    entries: [],
+    searchPrices: {
+      'deepseek-search-api': { amount: 0.004, currency: 'CNY' },
+      'other-search': { amount: 0.01, currency: 'USD' },
+    },
+  }), 'utf8')
+  const custom = new PricingStore(resolveConfig({ pricingFile: file }))
+  await custom.refresh()
+  assert.equal(custom.fileError, null)
+  assert.deepEqual(custom.snapshot().searchPrices['deepseek-search-api'], { amount: 0.004, currency: 'CNY' })
+  assert.deepEqual(custom.snapshot().searchPrices['other-search'], { amount: 0.01, currency: 'USD' })
+  assert.equal(custom.snapshot().searchPrices['deepseek-official'], undefined, '内置价不会被带到其他提供方')
+  assert.deepEqual(custom.snapshot().file.searchPrices['deepseek-search-api'], { amount: 0.004, currency: 'CNY' })
+
+  // 非法形状：整份文件被判无效（searchPrices 回退为空，生效价回到内置价）
+  for (const bad of [
+    { 'deepseek-search-api': { amount: -1, currency: 'CNY' } },
+    { 'deepseek-search-api': { amount: 0.005, currency: 'CNY', extra: 1 } },
+    { 'deepseek-search-api': 0.005 },
+    { '': { amount: 0.005, currency: 'CNY' } },
+  ]) {
+    await writeJson(file, JSON.stringify({ version: 1, entries: [], searchPrices: bad }), 'utf8')
     const invalid = new PricingStore(resolveConfig({ pricingFile: file }))
     await invalid.refresh()
-    assert.match(invalid.fileError ?? '', /searchPrice/, `非法 searchPrice ${bad} 应被判无效`)
-    assert.equal(invalid.snapshot().searchPrice, null)
+    assert.match(invalid.fileError ?? '', /searchPrices/, `非法 searchPrices ${JSON.stringify(bad)} 应被判无效`)
+    assert.deepEqual(invalid.snapshot().searchPrices['deepseek-search-api'], { amount: 0.005, currency: 'CNY' })
   }
+})
+
+await test('保存端点：searchPrices 缺省保留文件原值，显式空表清空，新配置校验后落盘', async () => {
+  const { mkdtemp, readFile, writeFile } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'token-fee-'))
+  const file = join(dir, 'token-fee.json')
+  await writeFile(file, JSON.stringify({
+    version: 1,
+    entries: [],
+    searchPrices: { 'other-search': { amount: 0.03, currency: 'USD' } },
+  }), 'utf8')
+  const { context, captured } = fakeContext()
+  apply(context, { pricingFile: file })
+  const route = captured.routes.find(row => row.path === '/api/token-fee/pricing')
+  assert.ok(route, '保存端点应已注册')
+
+  const post = async (payload) => {
+    const request = {
+      method: 'POST',
+      headers: { host: '127.0.0.1:3080', 'x-dsh-token-fee-action': 'save', 'content-type': 'application/json' },
+      socket: { remoteAddress: '127.0.0.1' },
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from(JSON.stringify(payload))
+      },
+    }
+    const response = {
+      status: 0,
+      payload: null,
+      writeHead(status) {
+        this.status = status
+      },
+      end(text) {
+        this.payload = JSON.parse(text)
+      },
+    }
+    await route.handler(request, response)
+    return response
+  }
+
+  // 1) 旧客户端 / 不认识的调用方不带 searchPrices：保留文件现有配置
+  const kept = await post({ entries: [] })
+  assert.equal(kept.status, 200)
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).searchPrices, { 'other-search': { amount: 0.03, currency: 'USD' } }, '缺省必须保留')
+  assert.deepEqual(kept.payload.searchPrices['other-search'], { amount: 0.03, currency: 'USD' })
+  assert.equal(kept.payload.searchPrices['deepseek-official'], undefined, '未配置的其他提供方不套用官方价')
+
+  // 2) 显式空表：清空文件层，生效价回到只有内置官方价
+  const cleared = await post({ entries: [], searchPrices: {} })
+  assert.equal(cleared.status, 200)
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).searchPrices, undefined, '显式空表才清空')
+  assert.deepEqual(cleared.payload.searchPrices, { 'deepseek-search-api': { amount: 0.005, currency: 'CNY' } })
+  assert.equal(cleared.payload.searchPrices['other-search'], undefined, '清空后旧的第三方单价不再生效')
+  assert.equal(cleared.payload.file.searchPrices !== undefined, true)
+
+  // 3) 新配置：覆盖内置价 + 追加其他提供方，都落盘并进快照
+  const saved = await post({
+    entries: [],
+    searchPrices: {
+      'deepseek-search-api': { amount: 0.004, currency: 'CNY' },
+      'deepseek-official': { amount: 0.02, currency: 'CNY' },
+    },
+  })
+  assert.equal(saved.status, 200)
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).searchPrices, {
+    'deepseek-search-api': { amount: 0.004, currency: 'CNY' },
+    'deepseek-official': { amount: 0.02, currency: 'CNY' },
+  })
+  assert.deepEqual(saved.payload.searchPrices['deepseek-search-api'], { amount: 0.004, currency: 'CNY' })
+  assert.deepEqual(saved.payload.searchPrices['deepseek-official'], { amount: 0.02, currency: 'CNY' })
+  assert.equal(saved.payload.searchPrices['deepseek-fetch-api'], undefined, '没配的提供方仍没有价')
+
+  // 4) 非法单价：400 拒绝，文件保持上一份有效内容
+  const rejected = await post({ entries: [], searchPrices: { 'deepseek-official': { amount: -1, currency: 'CNY' } } })
+  assert.equal(rejected.status, 400)
+  assert.equal(rejected.payload.ok, false)
+  assert.match(rejected.payload.message ?? '', /searchPrices/)
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).searchPrices['deepseek-official'], { amount: 0.02, currency: 'CNY' }, '失败请求不落盘')
 })
 
 for (const failure of failures) {
