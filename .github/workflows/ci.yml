@@ -34,6 +34,18 @@ jobs:
     # 进程级套件必须在**真实 dsh** 里跑：端点 404、装载崩溃、overlay 失效这类问题
     # 只能在真实装载路径上暴露。这里装上 dsh，并用 `--strict`（跳过即失败）跑，
     # 环境没装好就红，而不是静默绿。
+    # 两个版本都跑：
+    #   - 0.2.2-rc.3：无认证层的旧基线（web profile 用 pnpm 10）；
+    #   - 0.4.0-rc.1：当前目标版本，web 路由受启动令牌保护，脚本需经 /connect
+    #     换 Cookie 访问端点（profile 用 pnpm 11）。
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dsh: 0.2.2-rc.3
+            pnpm: '10'
+          - dsh: 0.4.0-rc.1
+            pnpm: '11'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -44,10 +56,11 @@ jobs:
       - run: npm ci
       - name: 安装 dsh 与 pnpm
         run: |
-          npm i -g @deepseek-ai/dsh@0.2.2-rc.3
+          npm i -g @deepseek-ai/dsh@${{ matrix.dsh }}
           corepack enable
-          corepack prepare pnpm@10 --activate
+          corepack prepare pnpm@${{ matrix.pnpm }} --activate
           dsh --version
+          pnpm --version
       - name: 把本插件装进隔离的 DSH_HOME
         run: |
           export DSH_HOME="$RUNNER_TEMP/dsh-home"
