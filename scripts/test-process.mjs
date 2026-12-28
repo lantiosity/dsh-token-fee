@@ -3,13 +3,18 @@
  * dsh-token-fee 进程级回归。
  *
  * `test-host.mjs` 用 `fakeContext()` 手搭上下文，覆盖不到真实装载路径。这里用
- * `--patch` overlay 把插件装进一个真实的 `dsh web` 进程，探测两个端点，并验证
+ * `--patch` overlay 把插件装进一个真实的 `dsh web` 进程，探测插件端点，并验证
  * **端点异常时进程仍然存活**——P0-1 的原始症状正是一个逃逸的 rejection 会让
  * `dsh web` 直接退出。
  *
- * 需要 `dsh` 在 PATH 上且本机可启动 web profile；任一条不满足时整体跳过。跳过用
+ * 需要 `dsh` 在 PATH 上、web profile 里装好了本插件、且本机可启动 web 进程；任一
+ * 条不满足时整体跳过。跳过用
  * **退出码 77**（autotools 的「skipped」约定），与「通过（0）」区分开——旧实现跳过
- * 也 exit 0，CI 因此看不出这 9 个用例其实一个都没跑。
+ * 也 exit 0，CI 因此看不出这些用例其实一个都没跑。
+ *
+ * DSH 0.4 起 web 路由默认受启动令牌保护（无 Cookie 一律 401）。本脚本从子进程
+ * 输出解析 WebApp 打印的带令牌入口 URL，经 `GET /connect?token=…` 换取 API
+ * Cookie 再访问端点；旧版 DSH 无此认证层，探测直接 200，脚本自动走无认证路径。
  *
  * 设 `TOKEN_FEE_REQUIRE_PROCESS=1`（CI 用）时跳过变成失败（退出码 1）：环境没装
  * `dsh` 之类的意外会让流水线直接红，而不是静默绿。
@@ -17,7 +22,7 @@
  * 运行：node scripts/test-process.mjs
  */
 
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { request as httpRequest, createServer } from 'node:http'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -59,6 +64,7 @@ const BASE = `http://127.0.0.1:${PORT}`
 const PRICING = `${BASE}/api/token-fee/pricing`
 const RESET = `${BASE}/api/token-fee/pricing/reset`
 const SUBAGENTS = `${BASE}/api/token-fee/subagents`
+const AUX = `${BASE}/api/token-fee/aux`
 const ACTION_HEADER = 'x-dsh-token-fee-action'
 const START_TIMEOUT_MS = 120_000
 const PROBE_CURRENCY = 'CNY'
@@ -67,6 +73,8 @@ const PROBE_RATE = 7.2
 
 let passed = 0
 const failures = []
+/** DSH 0.4 的 API Cookie（`name=value`）；旧版 DSH 无需认证时保持 null。 */
+let authCookie = null
 
 /** 运行一个用例并记录结果。 */
 async function test(label, body) {
@@ -101,9 +109,15 @@ async function waitForServer(deadline) {
   return false
 }
 
-/** 带超时的 fetch，避免用例挂死。 */
+/** 给请求带上 DSH 0.4 的 API Cookie（旧版无需认证时原样返回）。 */
+function withAuth(init = {}) {
+  if (authCookie === null) return init
+  return { ...init, headers: { ...(init.headers ?? {}), cookie: authCookie } }
+}
+
+/** 带超时的 fetch，避免用例挂死；自动附带认证 Cookie。 */
 async function fetchWithTimeout(url, init = {}) {
-  return fetch(url, { ...init, signal: AbortSignal.timeout(15_000) })
+  return fetch(url, withAuth({ ...init, signal: AbortSignal.timeout(15_000) }))
 }
 
 /**
@@ -113,16 +127,20 @@ async function fetchWithTimeout(url, init = {}) {
  * 只能走这一层。
  * @param path - 请求路径。
  * @param host - 要伪造的 Host 头。
+ * @param options - `{ cookie }`：回环 Host 的正向用例需要带上认证 Cookie；伪造
+ *   外部 Host 的负向用例不带（与浏览器的同源 Cookie 行为一致）。
  * @returns 状态码。
  */
-async function requestWithHost(path, host) {
+async function requestWithHost(path, host, options = {}) {
+  const headers = { host, accept: 'application/json' }
+  if (options.cookie === true && authCookie !== null) headers.cookie = authCookie
   return new Promise((resolve, reject) => {
     const req = httpRequest({
       host: '127.0.0.1',
       port: PORT,
       path,
       method: 'GET',
-      headers: { host, accept: 'application/json' },
+      headers,
       timeout: 15_000,
     }, (res) => {
       res.resume()
@@ -132,6 +150,78 @@ async function requestWithHost(path, host) {
     req.on('error', reject)
     req.end()
   })
+}
+
+// ---------------------------------------------------------------------------
+// DSH 0.4 的登录认证
+//
+// 0.4 起 web 路由默认受启动令牌保护：无 Cookie 的探测一律 401。WebApp 就绪后会把
+// 带启动令牌的入口 URL 打到 stdout（`dsh web: http://…/?token=…`，printUrl 默认开），
+// API 客户端拿这个令牌请求 `GET /connect?token=…`，换取一张 API Cookie，之后所有
+// 请求带上它即可。旧版 DSH 没有这层认证，探测直接 200，下面的逻辑自然跳过。
+// ---------------------------------------------------------------------------
+
+/** 子进程输出里的入口 URL 行（令牌只在内存里用，不写日志）。 */
+const ENTRY_URL_PATTERN = /dsh web:\s*(https?:\/\/\S+)/
+
+/** 把输出里的启动令牌打码，避免失败日志泄漏凭据。 */
+function redactOutput(text) {
+  return String(text ?? '').replace(/([?&]token=)[^\s&]+/g, '$1***')
+}
+
+/** 从累计的子进程输出里取启动令牌；没有或端口对不上就返回 null。 */
+function launchTokenFromOutput() {
+  const match = childOutput.match(ENTRY_URL_PATTERN)
+  if (!match) return null
+  try {
+    const url = new URL(match[1])
+    if (url.port !== String(PORT)) return null
+    const token = url.searchParams.get('token')
+    return token !== null && token !== '' ? token : null
+  } catch {
+    return null
+  }
+}
+
+/** 等启动 URL 行出现（WebApp 在就绪之后才打印，可能晚于第一次 401 探测）。 */
+async function waitForLaunchToken(timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const token = launchTokenFromOutput()
+    if (token !== null) return token
+    if (childExited !== null || spawnFailure !== null) return null
+    await new Promise(resolve => setTimeout(resolve, 200))
+  }
+  return launchTokenFromOutput()
+}
+
+/**
+ * 用启动令牌换 API Cookie（`GET /connect?token=…` → 3xx + Set-Cookie）。
+ * @param token - 启动令牌。
+ * @returns `{ ok, status, cookie, error? }`。
+ */
+async function connectWithLaunchToken(token) {
+  try {
+    const response = await fetch(`${BASE}/connect?token=${encodeURIComponent(token)}`, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    })
+    const raw = typeof response.headers.getSetCookie === 'function'
+      ? response.headers.getSetCookie()
+      : [response.headers.get('set-cookie')].filter(value => typeof value === 'string')
+    // Cookie 名带 authority；只要 name=value，属性（Path/HttpOnly/…）不再回传。
+    const cookie = raw
+      .map(value => value.split(';', 1)[0].trim())
+      .filter(value => value.includes('='))
+      .join('; ')
+    try { await response.arrayBuffer() } catch { /* 丢弃响应体即可 */ }
+    if (response.status < 300 || response.status >= 400 || cookie === '') {
+      return { ok: false, status: response.status, cookie: '' }
+    }
+    return { ok: true, status: response.status, cookie }
+  } catch (error) {
+    return { ok: false, status: 0, cookie: '', error: String(error?.message ?? error) }
+  }
 }
 
 // 用 id 定向的 config 覆盖，而不是 insert 一个新条目：插件本就以 bundle 形式装在
@@ -169,7 +259,14 @@ const command = `dsh --profile web --patch "${overlayPath}" --port ${PORT} --no-
  */
 function startChild() {
   try {
-    return spawn(command, { stdio: ['ignore', 'pipe', 'pipe'], shell: true })
+    if (process.platform === 'win32') {
+      // Windows 上 dsh 是 .cmd 垫片，必须经 shell 启动；停止时用 taskkill /T 杀整棵树。
+      return spawn(command, { stdio: ['ignore', 'pipe', 'pipe'], shell: true })
+    }
+    // POSIX 上直接起 dsh（不经 shell），child.pid 就是 dsh 本身，kill 不会只杀壳。
+    return spawn('dsh', ['--profile', 'web', '--patch', overlayPath, '--port', String(PORT), '--no-open'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
   } catch (error) {
     return { failed: String(error?.message ?? error) }
   }
@@ -191,15 +288,31 @@ child.on('exit', (code) => { childExited = code ?? 0 })
 // 'error' 是异步的 spawn 失败（ENOENT/EPERM），与同步 throw 同样要按跳过处理。
 child.on('error', (error) => { spawnFailure = String(error?.message ?? error) })
 
-/** 停掉子进程并等它真正退出。 */
+/**
+ * 停掉子进程（连同整棵进程树）并等它真正退出。
+ *
+ * Windows 上 `shell: true` 让 child 是 cmd.exe：`child.kill()` 只结束壳进程，
+ * 真正跑 dsh 的 node 孙进程会变成孤儿继续监听端口（实测每次 verify 残留一个
+ * 实例，累计 9 个）。`taskkill /T` 连同整棵进程树一起结束。
+ */
 async function stopChild() {
   if (childExited !== null) return
-  child.kill()
-  const deadline = Date.now() + 15_000
-  while (childExited === null && Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, 200))
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
+  } else {
+    try { child.kill() } catch { /* 可能已退出 */ }
   }
-  if (childExited === null) child.kill('SIGKILL')
+  let deadline = Date.now() + 15_000
+  while (childExited === null && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  if (childExited === null && process.platform !== 'win32') {
+    try { child.kill('SIGKILL') } catch { /* 忽略 */ }
+    deadline = Date.now() + 3_000
+    while (childExited === null && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+  }
 }
 
 let started = false
@@ -214,30 +327,53 @@ async function cleanup() {
   await rm(overlayDir, { recursive: true, force: true })
 }
 
-if (spawnFailure !== null) {
+/** 先停子进程（整棵进程树）再清理临时目录，最后以指定退出码退出。 */
+async function finish(code) {
+  await stopChild()
   await cleanup()
+  process.exit(code)
+}
+
+if (spawnFailure !== null) {
   console.log(`跳过进程级回归：无法启动 dsh（${spawnFailure}）。`)
-  process.exit(SKIP_CODE)
+  await finish(SKIP_CODE)
 }
 
 if (!started) {
-  await stopChild()
-  await cleanup()
   const hint = childExited !== null ? `子进程已退出（code ${childExited}）` : '启动超时'
   console.log(`跳过进程级回归：dsh web 未能在 ${PORT} 上应答（${hint}）。`)
-  console.log(childOutput.trim().split('\n').slice(-6).join('\n'))
-  process.exit(SKIP_CODE)
+  console.log(redactOutput(childOutput.trim().split('\n').slice(-6).join('\n')))
+  await finish(SKIP_CODE)
 }
 
-// 插件未装进 web profile 时端点不会注册，请求会落到 connection 的 /api 前缀
-// 处理器上（401）或直接 404。这是环境前提不满足，不是回归，因此跳过。
-const probe = await fetchWithTimeout(PRICING)
-if (probe.status === 401 || probe.status === 404) {
-  await stopChild()
-  await cleanup()
-  console.log(`跳过进程级回归：web profile 中未安装 @lantiosity/dsh-token-fee（探测返回 ${probe.status}）。`)
+// 探测端点：
+//   - 404：插件没装进 web profile（环境前提不满足，跳过）；
+//   - 401：DSH 0.4 的登录认证层先拦住请求，用启动令牌换 API Cookie 后重试；
+//   - 200：旧版 DSH 无认证层，或不带认证的实现，直接继续。
+let probe = await fetchWithTimeout(PRICING)
+if (probe.status === 401) {
+  const token = await waitForLaunchToken(15_000)
+  if (token === null) {
+    console.log('跳过进程级回归：DSH 需要登录认证，但子进程输出里没有带启动令牌的入口 URL（printUrl 是否被关闭？）。')
+    console.log(redactOutput(childOutput.trim().split('\n').slice(-6).join('\n')))
+    await finish(SKIP_CODE)
+  }
+  const connected = await connectWithLaunchToken(token)
+  if (!connected.ok) {
+    console.log(`进程级回归失败：已拿到启动令牌，但 /connect 换取 API Cookie 失败（状态 ${connected.status}${connected.error === undefined ? '' : `，${connected.error}`}）。`)
+    await finish(1)
+  }
+  authCookie = connected.cookie
+  probe = await fetchWithTimeout(PRICING)
+  if (probe.status === 401) {
+    console.log('进程级回归失败：携带 /connect 换来的 Cookie 后端点仍返回 401。')
+    await finish(1)
+  }
+}
+if (probe.status === 404) {
+  console.log('跳过进程级回归：web profile 中未安装 @lantiosity/dsh-token-fee（探测返回 404）。')
   console.log('先运行 dsh plugin --profile web add <本目录>，再执行本用例。')
-  process.exit(SKIP_CODE)
+  await finish(SKIP_CODE)
 }
 
 try {
@@ -265,6 +401,15 @@ try {
     // 汇率现在也有一层在用户文件里；快照必须把文件层单独暴露出来（保存时要写回它）。
     if (typeof body.file?.exchangeRates !== 'object' || body.file.exchangeRates === null) {
       throw new Error(`file.exchangeRates 缺失：${JSON.stringify(body.file)}`)
+    }
+    // 内置搜索单价只对应 DeepSeek 官方 Search API（deepseek-search-api），
+    // 不套用到旧版 deepseek-official：快照字段在真实装载路径下必须如此。
+    if (body.builtinSearchPrices?.['deepseek-search-api']?.amount !== 0.005
+      || body.builtinSearchPrices?.['deepseek-search-api']?.currency !== 'CNY') {
+      throw new Error(`内置搜索单价缺失：${JSON.stringify(body.builtinSearchPrices)}`)
+    }
+    if (body.searchPrices?.['deepseek-official'] !== undefined) {
+      throw new Error(`内置搜索单价不应套用到 deepseek-official：${JSON.stringify(body.searchPrices)}`)
     }
     // 节假日数据由 `new URL('../data/cn-holidays.json', import.meta.url)` 定位，
     // 这条断言确认它在真实装载路径下解析得到——装错位置或漏进 files 都会在这里露出来。
@@ -317,6 +462,23 @@ try {
     if (alive.status !== 200) throw new Error('探测子代理端点后价目端点不再应答')
   })
 
+  await test('辅助花费端点在真实装载路径下应答并优雅降级', async () => {
+    // 端点读不到会话时也必须回 200 + 空统计，而不是 500：它是面板的轮询目标。
+    const empty = await fetchWithTimeout(`${AUX}?session=process-probe-none`)
+    if (empty.status !== 200) throw new Error(`空会话期望 200，得到 ${empty.status}`)
+    const payload = await empty.json()
+    if (payload.ok !== true || payload.session !== 'process-probe-none') {
+      throw new Error(`响应不符：${JSON.stringify(payload)}`)
+    }
+    if (payload.searches?.total !== 0) throw new Error(`空会话搜索次数应为 0：${JSON.stringify(payload.searches)}`)
+    if (payload.purposes === null || typeof payload.purposes !== 'object') {
+      throw new Error(`purposes 应是对象：${JSON.stringify(payload.purposes)}`)
+    }
+    // 非回环 Host 被拒（与其它端点同一套守卫）。
+    const foreign = await requestWithHost(`${AUX}?session=x`, 'evil.example.com')
+    if (foreign !== 403) throw new Error(`非回环 Host 期望 403，得到 ${foreign}`)
+  })
+
   await test('缺少动作头的写请求被拒绝且进程存活', async () => {
     const response = await fetchWithTimeout(PRICING, {
       method: 'POST',
@@ -353,7 +515,7 @@ try {
   })
 
   await test('回环 Host 仍然放行', async () => {
-    const status = await requestWithHost('/api/token-fee/pricing', `127.0.0.1:${PORT}`)
+    const status = await requestWithHost('/api/token-fee/pricing', `127.0.0.1:${PORT}`, { cookie: true })
     if (status !== 200) throw new Error(`期望 200，得到 ${status}`)
   })
 

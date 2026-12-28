@@ -21,7 +21,9 @@ npm run pack:check     # npm pack --dry-run，核对发布载荷
 
 - 正常运行时退出码 `0`；环境不满足（没有 dsh、无法分配端口、插件未装进 profile）时退出码 **`77`**（autotools 的「skipped」约定），与失败区分开；
 - `--strict`（或 `TOKEN_FEE_REQUIRE_PROCESS=1`）把跳过变成失败（退出码 `1`）——CI 的 `process` job 就是这么用的；
-- `npm run verify` 由 `scripts/verify.mjs` 编排，显式把 `77` 当「跳过」放行并在末尾提示，因此**无 dsh 的环境里 `verify` 仍然是绿的**；真正的失败（其它非零码）照常变红。
+- `npm run verify` 由 `scripts/verify.mjs` 编排，显式把 `77` 当「跳过」放行并在末尾提示，因此**无 dsh 的环境里 `verify` 仍然是绿的**；真正的失败（其它非零码）照常变红；
+- DSH 0.4 起 web 路由受启动令牌保护：脚本从子进程输出解析 `dsh web: http://…/?token=…` 入口 URL，经 `GET /connect?token=…` 换取 API Cookie 后访问端点；旧版无认证层时自动走原路径；
+- Windows 上停止子进程用 `taskkill /T /F` 结束整棵进程树（`shell: true` 下只杀 `cmd.exe` 会留下 dsh 孤儿进程）；POSIX 直接 spawn `dsh`，不经过 shell。
 
 ## 测试套件
 
@@ -33,7 +35,7 @@ npm run pack:check     # npm pack --dry-run，核对发布载荷
 | `scripts/test-editor.mjs` | 组件级：直接驱动 `PricingEditor` 的保存按钮，断言真实 `POST` 请求体（汇率接线、文件无效时不发请求）——静态 HTML 断言咬不住这条路径 |
 | `scripts/test-install.mjs` | 安装器端到端：复制清单与 `files` 对齐、安装后**真的 import** host 半、`--check` 能发现缺文件、幂等（含手写单引号 patch） |
 | `scripts/test-verify.mjs` | 闸门语义：`verify` 对进程级退出码 0/77/其它的判定 |
-| `scripts/test-process.mjs` | 经 `--patch` overlay 装进真实 `dsh web`：端点契约、异常路径，以及**端点出错后进程仍然存活**（跳过 = 77，严格模式 = 失败） |
+| `scripts/test-process.mjs` | 经 `--patch` overlay 装进真实 `dsh web`（兼容 0.2.x 与 0.4 启动令牌认证）：价目表/搜索单价快照、辅助花费与子代理端点的应答与异常路径，以及**端点出错后进程仍然存活**（跳过 = 77，严格模式 = 失败） |
 
 `test-client.mjs` 会从 `<DSH_HOME>/profiles/node_modules` 解析真实 React；解析不到时**直接报错**（不会静默跳过——CI 有 devDependencies，正常情况下总能解析到）。
 
@@ -104,6 +106,8 @@ npm run pack:check     # npm pack --dry-run, to check the published payload
 
 - exit code `0` when it really ran; exit code **`77`** (the autotools "skipped" convention) when the environment cannot support it (no dsh, no free port, plugin not installed in the profile), which keeps "skipped" distinct from "failed";
 - `--strict` (or `TOKEN_FEE_REQUIRE_PROCESS=1`) turns a skip into a failure (exit code `1`) — that is what CI's `process` job uses;
+- Since DSH 0.4, web routes are protected by a launch token: the script parses `dsh web: http://…/?token=…` from the child output, exchanges the token at `GET /connect?token=…` for an API Cookie, and sends that Cookie on every request; older DSH versions without the auth layer take the original path;
+- On Windows the child tree is stopped with `taskkill /T /F` (with `shell: true`, killing only `cmd.exe` used to leave an orphaned dsh process); on POSIX the script spawns `dsh` directly without a shell.
 - `npm run verify` is orchestrated by `scripts/verify.mjs`, which explicitly treats `77` as "skipped" and reports it at the end, so **`verify` stays green where dsh is absent**; real failures still turn it red.
 
 ## Test suites
@@ -116,7 +120,7 @@ npm run pack:check     # npm pack --dry-run, to check the published payload
 | `scripts/test-editor.mjs` | Component level: drives `PricingEditor`'s save button directly and asserts the real `POST` body (exchange-rate wiring, no request while the file is invalid) — static HTML assertions cannot reach this path |
 | `scripts/test-install.mjs` | Installer end to end: copy list aligned with `files`, **really imports** the installed host half, `--check` catches missing files, idempotency (including a hand-written single-quoted patch) |
 | `scripts/test-verify.mjs` | Gate semantics: how `verify` classifies process-suite exit codes 0/77/other |
-| `scripts/test-process.mjs` | Installed into a real `dsh web` via a `--patch` overlay: endpoint contract, failure paths, and **the process staying alive after an endpoint error** (skip = 77, strict mode = failure) |
+| `scripts/test-process.mjs` | Installed into a real `dsh web` via a `--patch` overlay (compatible with both the 0.2.x and the 0.4 launch-token auth): pricing/search-price snapshot, auxiliary-spending and subagent endpoints, failure paths, and **the process staying alive after an endpoint error** (skip = 77, strict mode = failure) |
 
 `test-client.mjs` resolves real React from `<DSH_HOME>/profiles/node_modules`; when resolution fails it **errors out** rather than silently skipping (CI has devDependencies, so it normally always resolves).
 
