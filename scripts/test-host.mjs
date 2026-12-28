@@ -566,7 +566,7 @@ await test('只改价格/备注不作废检查点，改规则才作废', async (
   // `projectionVersion()` 进检查点的 `stateVersion`：它一变，DSH 就把整段日志从 seq 0
   // 重折。价格只影响展示换算、不影响时段归属，因此**不该**进指纹；规则（时区 / 高峰
   // 星期 / 窗口 / 节假日）才会改变 `tariff` 标签，必须进。
-  const { mkdtemp, writeFile } = await import('node:fs/promises')
+  const { mkdtemp, writeFile, utimes } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
   const dir = await mkdtemp(join(tmpdir(), 'token-fee-'))
@@ -579,8 +579,16 @@ await test('只改价格/备注不作废检查点，改规则才作废', async (
     schedule: { timezone: 'Asia/Shanghai', peakDays: [1, 2, 3, 4, 5], peakWindows: [['09:00', '12:00']] },
     prices: { peak: { input: 1, cacheRead: 0, cacheWrite: 0, output: 2 }, offPeak: { input: 0.5, cacheRead: 0, cacheWrite: 0, output: 1 } },
   }
+  // `PricingStore` 按文件的 `mtimeMs` 决定是否重新读取。Windows 上 `mtimeMs` 的
+  // 粒度是毫秒级（Node 22.19 的 CI 上实测如此），同一毫秒内连写的两份文件会被当成
+  // 「文件没改」而跳过刷新，断言就会随机读到上一份内容。每次写盘后显式把 mtime
+  // 推后（单调递增），让「文件变了 → 重新加载」与时钟粒度无关。
+  let clock = Date.now() + 60_000
   const write = async (entry) => {
     await writeFile(file, JSON.stringify({ version: 1, entries: [entry] }), 'utf8')
+    const stamp = new Date(clock)
+    clock += 1000
+    await utimes(file, stamp, stamp)
     await store.refresh()
   }
   const store = new PricingStore(resolveConfig({ pricingFile: file }))
@@ -1154,13 +1162,13 @@ await test('非回环来源被端点拒绝', async () => {
     },
     end() {},
   }
-  route.handler({
+  // 处理器是 async 的：等它跑完再断言，别靠固定 sleep（Windows runner 上会抖）。
+  await route.handler({
     method: 'GET',
     headers: { host: 'example.com' },
     socket: { remoteAddress: '203.0.113.5' },
     async *[Symbol.asyncIterator]() {},
   }, response)
-  await new Promise(resolve => setTimeout(resolve, 10))
   assert.equal(response.status, 403)
 })
 
@@ -1467,8 +1475,20 @@ await test('辅助花费：llm/stream 截取辅助调用 usage，tools/execute �
   assert.equal(empty.payload.searches.total, 0)
 
   // 4) 落盘与重新装载
-  await new Promise(resolve => setTimeout(resolve, 700))
-  const saved = JSON.parse(await readText(join(dir, 'token-fee-aux.json'), 'utf8'))
+  // 账本是 500ms 防抖写盘：Windows runner 上定时器可能晚于 700ms 才触发，固定
+  // sleep 会随机读到 ENOENT。这里轮询等文件出现（最多 5 秒），内容断言不变。
+  const auxFile = join(dir, 'token-fee-aux.json')
+  const deadline = Date.now() + 5000
+  let savedText = null
+  while (savedText === null) {
+    try {
+      savedText = await readText(auxFile, 'utf8')
+    } catch (error) {
+      if (error?.code !== 'ENOENT' || Date.now() > deadline) throw error
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+  }
+  const saved = JSON.parse(savedText)
   assert.equal(saved.version, 1)
   assert.equal(saved.sessions['sess-1'].purposes['auto-review'].calls, 1)
   assert.equal(saved.sessions['sess-1'].searches.total, 2)
