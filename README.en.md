@@ -203,7 +203,7 @@ All figures are CNY per million tokens, taken from DeepSeek's official pricing p
 
 ## Known limitations
 
-- **The endpoints are unavailable over a remote address**: the pricing endpoints accept loopback origins only. Reaching the GUI over a remote address such as Tailscale makes reads and writes return 403 and the panel show everything as unpriced. Edit `<DSH_HOME>/token-fee.json` directly instead.
+- **The endpoints are unavailable over a remote address**: the pricing endpoints accept loopback origins only — except when a request arrives through a local reverse proxy (such as tailscale serve) with a registered trusted `Host` (see `TRUSTED_PROXY_HOSTS`). Reaching the GUI over other remote addresses makes reads and writes return 403 and the panel show everything as unpriced. Edit `<DSH_HOME>/token-fee.json` directly instead.
 - **The holiday data needs updating every year**: `data/cn-holidays.json` currently covers 2026–2027 (the State Council's notice for a new year usually lands in the previous November). A year with no data falls back to the natural-weekday decision, so that year's public holidays count as peak.
 - **Cross-currency**: every currency is **always accumulated and shown side by side**, never dropped; folding them into a single total needs `exchangeRates` from you — the plugin makes no outbound requests and will not hard-code a rate that goes stale. A currency without a rate cannot enter the converted total and is named in the breakdown.
 - **The countdown does not carry hours into days**: a long gap across a weekend is shown as total hours (for example `63:00:00`).
@@ -214,9 +214,9 @@ All figures are CNY per million tokens, taken from DeepSeek's official pricing p
 
 ```bash
 npm run check         # syntax check
-npm test              # the three offline suites
-npm run test:process  # process-level regression: install into a real dsh web via a --patch overlay and probe the endpoints
-npm run verify        # the three above, in order (what CI runs)
+npm test              # offline suites (pricing / host / client / installer / component-level / gate semantics)
+npm run test:process  # process-level regression: install into a real dsh web via a --patch overlay and probe the endpoints (handles DSH 0.4 launch-token auth)
+npm run verify        # syntax check + offline suites + process-level regression (skips the process suite where dsh is absent; used by the CI test job)
 ```
 
 There is no build step; `lib/*.js` is the shipped artifact. The test suites, code structure and documentation index are in [`docs/development.md`](docs/development.md).

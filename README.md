@@ -203,7 +203,7 @@ node scripts/install.mjs --check    # 校验既有安装
 
 ## 已知限制
 
-- **远程访问时端点不可用**：价目表端点只接受回环来源。经 Tailscale 等远程地址访问 GUI 时读写端点返回 403，面板显示「未配置价格」。此时请直接编辑 `<DSH_HOME>/token-fee.json`。
+- **远程访问时端点不可用**：价目表端点只接受回环来源——例外是经本机反向代理（如 tailscale serve）访问且 `Host` 为已登记的可信域名的情况（见 `TRUSTED_PROXY_HOSTS`）。其它经远程地址访问 GUI 时读写端点返回 403，面板显示「未配置价格」，此时请直接编辑 `<DSH_HOME>/token-fee.json`。
 - **节假日数据要逐年更新**：`data/cn-holidays.json` 目前覆盖 2026–2027 年（新年度的国务院通知通常在上一年的 11 月发布）。文件里没有的年份会退回「按自然工作日判定」，即该年的法定节假日按高峰价计。
 - **跨币种**：各币种**始终并列累加显示**，不会丢；但折算成单一合计需要你自己配 `exchangeRates`——插件不做外发请求，也不会硬编码一个会过期的汇率。缺汇率的币种会折算不进合计，并在明细里点名。
 - **倒计时的小时不进位到天**：跨周末的长间隔按总小时数显示（例如 `63:00:00`）。
@@ -214,9 +214,9 @@ node scripts/install.mjs --check    # 校验既有安装
 
 ```bash
 npm run check         # 语法检查
-npm test              # 三个离线套件
-npm run test:process  # 进程级回归：用 --patch overlay 装进真实 dsh web 并探测端点
-npm run verify        # 上面三个依次跑（CI 用的就是它）
+npm test              # 离线套件（pricing / host / client / 安装器 / 组件级 / 闸门语义）
+npm run test:process  # 进程级回归：用 --patch overlay 装进真实 dsh web 并探测端点（自动处理 DSH 0.4 的启动令牌认证）
+npm run verify        # 语法检查 + 离线套件 + 进程级回归（无 dsh 时进程级跳过；CI 的 test job 用它）
 ```
 
 本仓库无构建步骤，`lib/*.js` 就是发布的产物。测试套件、代码结构与文档索引见 [`docs/development.md`](docs/development.md)。

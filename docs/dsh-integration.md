@@ -10,6 +10,8 @@
 
 核对范围是 `dsh-v0.1.5-rc.1` 到 `dsh-v0.1.7-rc.1` 之间的 8 个 tag（`0.1.5-rc.1/rc.2/rc.3`、`0.1.6-alpha.1/alpha.2`、`0.1.7-alpha.1/alpha.2/rc.1`），并在 **`dsh-v0.1.7-rc.2`、`dsh-v0.2.0-rc.1`、`dsh-v0.2.0-rc.2`**，0.2.1 线上的 **`alpha.1`–`alpha.5`、`rc.1`、`rc.2`**（共 7 个 tag），以及当前运行基线 **`0.2.2-rc.3`** 上对同一组契约面做了复核（0.2.2 线引入的 `sessionQuery.observeSession({ projectionMode })` 与 `subagent/catalog` 事件形状按 `deepseek-harness-sc` 源码逐项核对）。上游从 `0.1.6-alpha.2` 到 `0.2.2-rc.3` 之间改动很大（`0.1.7-rc.1`→`0.2.0-rc.2` 就有 794 个提交、1155 个文件），但**本插件依赖的表面全部没有变**：图标导出名、`conversation.composer.dock` 的 `{ kind: 'list', scope: 'session' }`、`Menu`/`Button` 的导出与 props、`--dsw-alias-*`/`--dsw-specific-menu`/`--dsw-menu-backdrop-filter` 这些设计 token、`useProjection` 标准座位、以及 host 侧的 `sessionProjections.register`、`ctx.inject`、`ctx.get('llm')`、`ctx.webServer.register`、`ctx.locale.register`、`settings.section` 与 `ctx.slots.inject`——逐一在每个 tag 上确认存在，`Menu`/`Button` 的 props 接口还与 `0.1.7-rc.1` 逐字一致。`package.json` 里 `dsh.client.inject` 声明的 6 个宿主包在 0.2.2-rc.3 上也全部还在。
 
+**0.4 更新**：CI 的进程级回归同时覆盖 `0.2.2-rc.3` 与 `0.4.0-rc.1`（后者经启动令牌 `/connect` 换 Cookie 访问端点）；0.4 上的辅助花费依赖 `llm/stream` 与 `tools/execute` 瀑布，两个版本的行为见 [v0.6.2 发布说明](release-notes/v0.6.2.md)。
+
 0.2.1 线带来两条**新的版本边界，但都是视觉层面的**（见下表）：官方统计胶囊拆成两条 dock 条目、胶囊圆角由全圆角改为 `--dsw-radius-sm`。**没有任何一条会打断插件**——胶囊仍照旧独立占一条 dock 条目，dock 的行布局也没变。
 
 **全程稳定的契约面**（8 个 tag 逐个核对）：
@@ -105,6 +107,8 @@ This plugin is a third-party bundle riding on DSH's **pre-stable public interfac
 ## Version compatibility
 
 The check covered the eight tags from `dsh-v0.1.5-rc.1` to `dsh-v0.1.7-rc.1` (`0.1.5-rc.1/rc.2/rc.3`, `0.1.6-alpha.1/alpha.2`, `0.1.7-alpha.1/alpha.2/rc.1`), and **re-audited the same contract surfaces on `dsh-v0.1.7-rc.2`, `dsh-v0.2.0-rc.1`, `dsh-v0.2.0-rc.2` and the seven tags of the 0.2.1 line (`alpha.1`–`alpha.5`, `rc.1`, `rc.2`)**. The upstream change from `0.1.7-rc.1` to `0.2.1-rc.2` is large — `0.1.7-rc.1` to `0.2.0-rc.2` alone is 794 commits and 1155 files — but **every surface this plugin touches stayed put**: the icon export names, `conversation.composer.dock`'s `{ kind: 'list', scope: 'session' }`, the exports and props of `Menu`/`Button`, the design tokens `--dsw-alias-*`/`--dsw-specific-menu`/`--dsw-menu-backdrop-filter`, the `useProjection` standard seat, and on the host side `sessionProjections.register`, `ctx.inject`, `ctx.get('llm')`, `ctx.webServer.register`, `ctx.locale.register`, `settings.section` and `ctx.slots.inject` — each confirmed present on every tag, with the `Menu`/`Button` props identical to `0.1.7-rc.1` verbatim. The six host packages declared in `dsh.client.inject` are all still present on 0.2.1-rc.2 as well.
+
+**0.4 update**: CI's process-level regression covers both `0.2.2-rc.3` and `0.4.0-rc.1` (the latter authenticates through the launch token at `/connect` to obtain a Cookie); auxiliary spending on 0.4 depends on the `llm/stream` and `tools/execute` waterfalls — see the [v0.6.2 release notes](release-notes/v0.6.2.md).
 
 The 0.2.1 line brings **two new boundaries, both visual** (see the table below): the built-in stats pills split into two dock entries, and the pill corner radius went from fully round to `--dsw-radius-sm`. **Neither breaks the plugin** — the pill still occupies a dock entry of its own and the dock's row layout is unchanged.
 
